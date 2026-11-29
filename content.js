@@ -1,8 +1,11 @@
 (() => {
   const IMG_SELECTOR = 'img[src*="pbs.twimg.com/media/"]';
+  // 동영상 썸네일 사진과 동영상 플레이어
+  const THUMB_SELECTOR = 'img[src*="_video_thumb/"]';
+  const MEDIA_SELECTOR = `${IMG_SELECTOR}, ${THUMB_SELECTOR}, video`;
   const BTN_CLASS = 'xps-btn';
   const MIN_SIZE = 80; // 이보다 작은 썸네일에는 버튼을 붙이지 않는다.
-  const STATUS_RE = /^\/([^/]+)\/status\/(\d+)(?:\/photo\/(\d+))?/;
+  const STATUS_RE = /^\/([^/]+)\/status\/(\d+)(?:\/(?:photo|video)\/(\d+))?/;
 
   const ICON_DOWNLOAD =
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0l-4.5-4.5M12 14l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -47,6 +50,13 @@
       const meta = parseStatus(time.closest('a').getAttribute('href'));
       if (meta) return meta;
     }
+    // 4) 새 X 화면에는 시간 링크가 없다. 게시물 안의 첫 게시물 링크를 쓴다.
+    if (article) {
+      for (const a of article.querySelectorAll('a[href*="/status/"]')) {
+        const meta = parseStatus(a.getAttribute('href'));
+        if (meta) return { handle: meta.handle, tweetId: meta.tweetId, index: '' };
+      }
+    }
     return null;
   }
 
@@ -60,12 +70,55 @@
     }, 1600);
   }
 
-  // 버튼이 붙은 사진의 주소와 게시물 정보. X가 화면을 다시 그리면 사진 요소가 사라질 수 있으므로
+  // ---- 동영상 주소 ----
+  // hook.js가 X의 게시물 데이터에서 읽어 보내 준 동영상 정보. 썸네일 주소로 찾는다.
+  const MAX_VIDEOS = 3000;
+  const videos = new Map(); // 썸네일 키 -> { url, meta }
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== window || !e.data || e.data.source !== 'xps-hook' || !Array.isArray(e.data.items)) return;
+    for (const item of e.data.items) {
+      if (!item || typeof item.poster !== 'string' || typeof item.url !== 'string') continue;
+      const key = XPS.mediaKey(item.poster);
+      if (!key || !XPS.isVideoUrl(item.url)) continue;
+      let meta = null;
+      try {
+        meta = parseStatus(new URL(item.page).pathname);
+      } catch {}
+      videos.set(key, { url: item.url, meta });
+    }
+    while (videos.size > MAX_VIDEOS) videos.delete(videos.keys().next().value);
+    schedule(); // 썸네일이 동영상으로 확인되면 버튼을 붙인다.
+  });
+  window.postMessage({ source: 'xps-content', type: 'ready' }, location.origin);
+
+  // 버튼이 붙은 요소가 사진인지 동영상인지, 무엇을 받아야 하는지 정리한다.
+  function describe(el) {
+    const isVideo = el.tagName === 'VIDEO';
+    const shown = isVideo ? el.poster : el.currentSrc || el.src;
+    const known = videos.get(XPS.mediaKey(shown));
+    if (known) return { kind: 'video', url: known.url, poster: shown, meta: known.meta || findMeta(el) };
+    if (isVideo) {
+      // GIF는 플레이어에 MP4 주소가 그대로 들어 있다. 일반 동영상은 주소를 모르면 background가 찾아본다.
+      const src = el.currentSrc || el.src || '';
+      return { kind: 'video', url: XPS.isVideoUrl(src) ? src : '', poster: shown, meta: findMeta(el) };
+    }
+    const gif = /\/tweet_video_thumb\/([^/.?]+)/.exec(shown);
+    if (gif) {
+      return { kind: 'video', url: 'https://video.twimg.com/tweet_video/' + gif[1] + '.mp4', poster: shown, meta: findMeta(el) };
+    }
+    return { kind: 'photo', src: shown, meta: findMeta(el) };
+  }
+
+  // 버튼이 붙은 사진·동영상에서 저장할 내용을 뽑는다. X가 화면을 다시 그리면 요소가 사라질 수 있으므로
   // 입력창을 열 때 미리 뽑아 둔다.
   function payloadOf(btn) {
-    let img = btn._xpsImg;
-    if (!img || !img.isConnected) img = btn.parentElement && btn.parentElement.querySelector(IMG_SELECTOR);
-    return img ? { src: img.currentSrc || img.src, meta: findMeta(img) } : null;
+    let el = btn._xpsEl;
+    if (!el || !el.isConnected) {
+      const zone = btn.parentElement;
+      el = zone && (zone.querySelector('video') || zone.querySelector(IMG_SELECTOR + ', ' + THUMB_SELECTOR));
+    }
+    return el ? describe(el) : null;
   }
 
   async function save(btn, payload, note) {
@@ -74,7 +127,10 @@
     try {
       const res = await chrome.runtime.sendMessage({
         type: 'xps-download',
-        src: payload.src,
+        kind: payload.kind,
+        src: payload.src || '',
+        url: payload.url || '',
+        poster: payload.poster || '',
         meta: payload.meta,
         note: note || '',
       });
@@ -110,7 +166,7 @@
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-label', '저장 코멘트');
     el.innerHTML =
-      '<textarea class="xps-pop-text" rows="3" placeholder="왜 저장하나요? (비워 두면 사진만 저장)"></textarea>' +
+      '<textarea class="xps-pop-text" rows="3" placeholder="왜 저장하나요? (비워 두면 코멘트 없이 저장)"></textarea>' +
       '<div class="xps-pop-row">' +
       '<span class="xps-pop-hint">Enter 저장 · Esc 취소</span>' +
       '<button type="button" class="xps-pop-cancel">취소</button>' +
@@ -176,11 +232,11 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = BTN_CLASS;
-    btn.title = '원본 화질로 저장 (Shift+클릭: 코멘트 없이 바로 저장)';
-    btn.setAttribute('aria-label', '원본 화질로 저장');
+    btn.title = '저장 (Shift+클릭: 코멘트 없이 바로 저장)';
+    btn.setAttribute('aria-label', '저장');
     btn.innerHTML = ICON_DOWNLOAD;
 
-    // 버튼을 눌러도 사진 뷰어가 열리거나 닫히지 않도록 이벤트를 여기서 멈춘다.
+    // 버튼을 눌러도 사진 뷰어가 열리거나 동영상이 재생·정지되지 않도록 이벤트를 여기서 멈춘다.
     const stop = (e) => e.stopPropagation();
     for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend']) {
       btn.addEventListener(type, stop);
@@ -195,29 +251,52 @@
     return btn;
   }
 
-  // 사진과 크기가 같은 가장 바깥 상위 요소. 버튼은 여기에 붙인다.
-  // X 화면에 따라 사진 위에 투명한 링크가 덮여 있어서, 사진 바로 옆에 붙이면 버튼이 링크 밑에 깔린다.
-  function findZone(img) {
-    const r = img.getBoundingClientRect();
-    let zone = img.parentElement;
-    for (let el = zone.parentElement, depth = 0; el && depth < 5; el = el.parentElement, depth++) {
-      const q = el.getBoundingClientRect();
-      if (Math.abs(q.width - r.width) > 2 || Math.abs(q.height - r.height) > 2) break;
-      zone = el;
+  // 사진·동영상과 크기가 같은 가장 바깥 상위 요소. 버튼은 여기에 붙인다.
+  // X는 사진 위에 투명한 링크를, 동영상 위에 재생 조작 층을 덮어 두기 때문에
+  // 바로 옆에 붙이면 버튼이 그 밑에 깔린다.
+  function findZone(el) {
+    const r = el.getBoundingClientRect();
+    let zone = el.parentElement;
+    for (let up = zone.parentElement, depth = 0; up && depth < 20; up = up.parentElement, depth++) {
+      const q = up.getBoundingClientRect();
+      if (q.width === 0 && q.height === 0) continue; // 자리만 차지하지 않는 묶음 요소(display: contents)는 건너뛴다.
+      if (Math.abs(q.width - r.width) > 4 || Math.abs(q.height - r.height) > 4) break;
+      zone = up;
     }
     return zone;
   }
 
-  const attached = new WeakMap(); // 사진 -> 버튼
+  // zone과 크기가 같은 안쪽·바깥쪽 영역에 이미 붙어 있는 버튼을 찾는다.
+  function overlappingButton(zone) {
+    const r = zone.getBoundingClientRect();
+    const same = (other) => {
+      const q = other.getBoundingClientRect();
+      return Math.abs(q.width - r.width) <= 8 && Math.abs(q.height - r.height) <= 8;
+    };
+    const outer = zone.parentElement && zone.parentElement.closest('.xps-zone');
+    if (outer && same(outer)) {
+      const btn = outer.querySelector(`:scope > .${BTN_CLASS}`);
+      if (btn) return btn;
+    }
+    for (const btn of zone.querySelectorAll(`.xps-zone > .${BTN_CLASS}`)) {
+      if (same(btn.parentElement)) return btn;
+    }
+    return null;
+  }
 
-  function attach(img) {
-    const known = attached.get(img);
+  const attached = new WeakMap(); // 사진·동영상 요소 -> 버튼
+
+  function attach(el) {
+    const known = attached.get(el);
     if (known && known.isConnected) return;
-    if (!img.parentElement) return;
-    if (img.clientWidth < MIN_SIZE || img.clientHeight < MIN_SIZE) return;
+    if (!el.parentElement) return;
+    if (el.clientWidth < MIN_SIZE || el.clientHeight < MIN_SIZE) return;
+    // 동영상 썸네일은 주소를 아는 경우(또는 GIF)에만 버튼을 붙인다.
+    if (el.tagName === 'IMG' && el.matches(THUMB_SELECTOR) && describe(el).kind !== 'video') return;
 
-    const zone = findZone(img);
-    let btn = zone.querySelector(`:scope > .${BTN_CLASS}`);
+    const zone = findZone(el);
+    // 동영상과 그 썸네일처럼 같은 자리에 겹친 요소는 버튼 하나를 같이 쓴다.
+    let btn = zone.querySelector(`:scope > .${BTN_CLASS}`) || overlappingButton(zone);
     if (!btn) {
       zone.classList.add('xps-zone');
       // 버튼의 배치 기준이 되도록 한다.
@@ -225,13 +304,15 @@
       btn = makeButton();
       zone.appendChild(btn);
     }
-    btn._xpsImg = img; // X가 사진 요소를 새로 그리면 새 요소로 바꿔 기억한다.
-    attached.set(img, btn);
+    // X가 요소를 새로 그리면 새 요소로 바꿔 기억한다. 같은 자리에 동영상과 썸네일이 함께 있으면 동영상을 우선한다.
+    const current = btn._xpsEl;
+    if (!(current && current.isConnected && current.tagName === 'VIDEO' && el.tagName !== 'VIDEO')) btn._xpsEl = el;
+    attached.set(el, btn);
   }
 
   function scan() {
     scheduled = false;
-    for (const img of document.querySelectorAll(IMG_SELECTOR)) attach(img);
+    for (const el of document.querySelectorAll(MEDIA_SELECTOR)) attach(el);
   }
 
   let scheduled = false;

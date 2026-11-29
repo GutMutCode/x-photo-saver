@@ -33,6 +33,34 @@
     };
   }
 
+  // 사진·썸네일 주소를 비교용 키로 바꾼다 (확장자와 크기 표시는 뗀다).
+  // 예) https://pbs.twimg.com/media/ABC.jpg, .../media/ABC?format=jpg&name=small -> /media/ABC
+  function mediaKey(src) {
+    try {
+      const url = new URL(src);
+      if (url.hostname !== 'pbs.twimg.com') return '';
+      return url.pathname.replace(/:\w+$/, '').replace(/\.\w+$/, '');
+    } catch {
+      return '';
+    }
+  }
+
+  // X 동영상 파일 주소인지 확인한다.
+  function isVideoUrl(src) {
+    try {
+      const url = new URL(src);
+      return url.protocol === 'https:' && url.hostname === 'video.twimg.com' && /\.mp4$/.test(url.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  // 동영상 주소에서 파일 이름용 ID를 뽑는다.
+  function videoId(src) {
+    const m = /\/(?:amplify_video|ext_tw_video|tweet_video)\/([^/.]+)/.exec(src) || /\/([^/]+)\.mp4/.exec(src);
+    return m ? m[1] : 'video';
+  }
+
   // 파일 이름: 계정_게시물ID_순번.확장자 (게시물 정보를 못 찾으면 미디어 ID)
   function fileName(orig, meta) {
     const clean = (s) => String(s).replace(/[^\w.-]/g, '_');
@@ -57,13 +85,15 @@
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
-  // 기록 파일 내용. records는 최신순 배열: { file, note, handle, tweetId, savedAt }
+  // 기록 파일 내용. records는 최신순 배열: { file, kind, note, handle, tweetId, savedAt }
   function buildNotesMarkdown(records) {
-    const lines = ['# X 저장 기록', '', `사진 ${records.length}장 · 최신순`, ''];
+    const lines = ['# X 저장 기록', '', `${records.length}건 · 최신순`, ''];
     for (const r of records) {
       const who = r.handle ? ` · @${r.handle}` : '';
       lines.push(`## ${formatDate(r.savedAt)}${who}`, '');
-      lines.push(`![${r.file}](${encodeURI(r.file)})`, '');
+      // 동영상은 링크로, 사진은 그림으로 넣는다.
+      if (r.kind === 'video') lines.push(`[▶ ${r.file}](${encodeURI(r.file)})`, '');
+      else lines.push(`![${r.file}](${encodeURI(r.file)})`, '');
       for (const line of String(r.note).split(/\r?\n/)) lines.push(`> ${line}`.trimEnd());
       lines.push('');
       if (r.handle && r.tweetId) {
@@ -83,5 +113,5 @@
     return btoa(bin);
   }
 
-  self.XPS = { NOTES_FILE, toOrig, fileName, inFolder, buildNotesMarkdown, toBase64 };
+  self.XPS = { NOTES_FILE, toOrig, mediaKey, isVideoUrl, videoId, fileName, inFolder, buildNotesMarkdown, toBase64 };
 })();
